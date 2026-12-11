@@ -5,6 +5,7 @@ import random
 import re
 import sys
 import time
+from typing import Any
 
 import requests
 from ASF import IPC
@@ -20,8 +21,14 @@ logging.basicConfig(
 
 log = logging.getLogger("urbanGUI")
 
+DEFAULT_PACKAGE_LIST_URL = (
+    "https://raw.githubusercontent.com/Luois45/claim-free-steam-packages/"
+    "auto-update/package_list.txt"
+)
+DEFAULT_ACTIVATION_DELAY = 74
 
-def load_config():
+
+def load_config() -> dict[str, Any]:
     try:
         with open("config.json", encoding="utf8") as file:
             loaded_config = json.load(file)
@@ -35,17 +42,17 @@ def load_config():
         sys.exit(0)
 
 
-def get_username_input_sentence():
+def get_username_input_sentence() -> str:
     sentence = "Enter your steam username to download IDs of owned games to skip them when activating packages."
     sentence += "\nIf you don't want to enter your username just leave it empty and press enter."
     sentence += "\nThe steam username is the username in the url when opening your steam profile."
-    sentence += "\nexample: https://steamcommunity.com/id/Louis_45/ → Louis_45 is the steam username"
+    sentence += "\nexample: https://steamcommunity.com/id/Louis_45/ \u2192 Louis_45 is the steam username"
     sentence += "\nYour Steam username:"
     return sentence
 
 
-def create_config():
-    my_config = {
+def create_config() -> dict[str, Any]:
+    my_config: dict[str, Any] = {
         "IPC": {
             "host": "http://localhost:1242",
             "password": "your IPC password",
@@ -53,6 +60,8 @@ def create_config():
         },
         "STEAM": {"username": "your STEAM username"},
         "repeat_hour_delay": "2",
+        "package_list_url": DEFAULT_PACKAGE_LIST_URL,
+        "activation_delay_seconds": str(DEFAULT_ACTIVATION_DELAY),
     }
     my_config["IPC"]["host"] = input("Enter your ArchiSteamFarm host address: ")
     my_config["IPC"]["password"] = input("Enter your ArchiSteamFarm host password: ")
@@ -67,45 +76,64 @@ def create_config():
 config = load_config()
 
 
-async def activate_packages(asf, tries):
-    url = "https://raw.githubusercontent.com/Luois45/claim-free-steam-packages/auto-update/package_list.txt"
-    with requests.get(url) as file:
-        package_list = file.text.split(",")
+def fetch_package_list(url: str) -> list[str]:
+    try:
+        response = requests.get(url, timeout=30)
+        response.raise_for_status()
+        package_list = response.text.split(",")
         print(f"Downloaded repo package list with {len(package_list)} free packages.")
+        return package_list
+    except requests.RequestException as e:
+        print(f"Failed to download package list: {e}")
+        sys.exit(1)
 
-    activated_package = False
+
+def fetch_owned_games(steam_username: str) -> str:
+    try:
+        response = requests.get(
+            f"https://steamcommunity.com/id/{steam_username}/games/?tab=all",
+            timeout=30,
+        )
+        response.raise_for_status()
+        html = response.text
+        regex = re.compile(r'"appid":(\d+),')
+        results_list = regex.findall(html)
+        log.info(
+            "Fetched %s packages to activated_packages.txt using Steam Username",
+            len(results_list),
+        )
+        return "".join(result + "," for result in results_list)
+    except requests.RequestException as e:
+        log.warning("Failed to fetch owned games for %s: %s", steam_username, e)
+        return ""
+
+
+def load_activated_packages() -> list[str]:
     try:
         with open("activated_packages.txt", encoding="utf8") as file:
-            activated_packages = file.read().split(",")
+            return file.read().split(",")
     except FileNotFoundError:
         with open("activated_packages.txt", "w", encoding="utf8") as file:
             log.info("Created activated_packages file")
             steam_username = config["STEAM"]["username"]
             if steam_username not in {"", "your STEAM username"}:
-                with requests.get(
-                    f"https://steamcommunity.com/id/{steam_username}/games/?tab=all",
-                ) as response:
-                    html = response.text
-                    regex = re.compile(r'"appid":(\d+),')
-                    results_list = regex.findall(html)
-                    log.info(
-                        "Fetched %s packages to activated_packages.txt using Steam Username",
-                        len(results_list),
-                    )
-                    results = ""
-                    for result in results_list:
-                        results += result + ","
-                    file.write(results)
-                    del results
-                    del results_list
+                file.write(fetch_owned_games(steam_username))
         with open("activated_packages.txt", encoding="utf8") as file:
-            activated_packages = file.read().split(",")
+            return file.read().split(",")
 
-    apps = []
-    for app in package_list:
-        if app not in activated_packages:
-            apps.append(app)
+
+async def activate_packages(asf: IPC, tries: int) -> bool:
+    url = config.get("package_list_url", DEFAULT_PACKAGE_LIST_URL)
+    package_list = fetch_package_list(url)
+    activated_packages = load_activated_packages()
+
+    apps = [app for app in package_list if app not in activated_packages]
     random.shuffle(apps)
+
+    activated_package = False
+    activation_delay = int(
+        config.get("activation_delay_seconds", DEFAULT_ACTIVATION_DELAY)
+    )
 
     if len(apps) > 0:
         print(
@@ -113,7 +141,6 @@ async def activate_packages(asf, tries):
         )
 
         for app in tqdm(apps, desc=f"{tries} attempt: Activating licenses"):
-
             cmd = "!addlicense " + ",".join(config["IPC"]["accounts"]) + " app/" + app
             resp = await asf.Api.Command.post(body={"Command": cmd})
 
@@ -127,13 +154,12 @@ async def activate_packages(asf, tries):
                         file.write(app + ",")
             else:
                 log.info("Error: %s", resp.message)
-            time.sleep(74)
+            time.sleep(activation_delay)
     else:
         print(
             f"Out of {len(package_list)} known free packages, all are already activated. Skipping activation phase.",
         )
-    del activated_packages
-    del package_list
+
     delay = int(config["repeat_hour_delay"]) * 3600
     print(
         f"Waiting {config['repeat_hour_delay']} hours to check for new free packages.",
@@ -143,7 +169,7 @@ async def activate_packages(asf, tries):
     return activated_package
 
 
-async def main():
+async def main() -> None:
     async with IPC(
         ipc=config["IPC"]["host"],
         password=config["IPC"]["password"],

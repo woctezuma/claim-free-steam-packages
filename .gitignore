@@ -1,0 +1,5 @@
+config.json
+activated_packages.txt
+logging.txt
+__pycache__/
+*.pyc
