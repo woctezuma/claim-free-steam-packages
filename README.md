@@ -20,6 +20,14 @@ pip install -r requirements.txt
 python activate_packages.py
 ```
 
+The first run creates `config.json` with the IPC host, accounts, Steam username, and delays. The IPC password is never written to this file. Set the `ASF_IPC_PASSWORD` environment variable or leave it unset to enter the password through a hidden prompt. Any legacy `IPC.password` value is ignored; remove it from existing configuration files.
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
 <!-- Definitions -->
 
 [steamdb-free-packages]: <https://steamdb.info/freepackages/>
