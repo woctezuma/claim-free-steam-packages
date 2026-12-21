@@ -1,36 +1,32 @@
 import asyncio
+import getpass
 import json
 import logging
+import os
 import random
 import re
 import sys
-import time
 from typing import Any
 
 import requests
 from ASF import IPC
 from tqdm import tqdm
 
-logging.basicConfig(
-    filename="logging.txt",
-    filemode="w",
-    format="%(asctime)s,%(msecs)d %(name)s %(levelname)s %(message)s",
-    datefmt="%H:%M:%S",
-    level=logging.WARNING,
-)
-
-log = logging.getLogger("urbanGUI")
+log = logging.getLogger(__name__)
 
 DEFAULT_PACKAGE_LIST_URL = (
     "https://raw.githubusercontent.com/Luois45/claim-free-steam-packages/"
     "auto-update/package_list.txt"
 )
 DEFAULT_ACTIVATION_DELAY = 74
+CONFIG_FILE = "config.json"
+ACTIVATED_PACKAGES_FILE = "activated_packages.txt"
+LOGGING_FILE = "logging.txt"
 
 
 def load_config() -> dict[str, Any]:
     try:
-        with open("config.json", encoding="utf8") as file:
+        with open(CONFIG_FILE, encoding="utf8") as file:
             loaded_config = json.load(file)
             return loaded_config
     except FileNotFoundError:
@@ -38,8 +34,9 @@ def load_config() -> dict[str, Any]:
     except json.decoder.JSONDecodeError:
         print(
             "Config file is not valid JSON. Please delete the config file and run the script again.",
+            file=sys.stderr,
         )
-        sys.exit(0)
+        raise SystemExit(1) from None
 
 
 def get_username_input_sentence() -> str:
@@ -55,7 +52,6 @@ def create_config() -> dict[str, Any]:
     my_config: dict[str, Any] = {
         "IPC": {
             "host": "http://localhost:1242",
-            "password": "your IPC password",
             "accounts": ["ASF"],
         },
         "STEAM": {"username": "your STEAM username"},
@@ -64,23 +60,32 @@ def create_config() -> dict[str, Any]:
         "activation_delay_seconds": str(DEFAULT_ACTIVATION_DELAY),
     }
     my_config["IPC"]["host"] = input("Enter your ArchiSteamFarm host address: ")
-    my_config["IPC"]["password"] = input("Enter your ArchiSteamFarm host password: ")
     my_config["STEAM"]["username"] = input(get_username_input_sentence())
     log.debug("Saving config file")
-    with open("config.json", "w", encoding="utf8") as file:
+    with open(CONFIG_FILE, "w", encoding="utf8") as file:
         file.write(json.dumps(my_config))
     log.debug("Saved config file")
     return my_config
 
 
-config = load_config()
+def get_ipc_password() -> str:
+    password = os.environ.get("ASF_IPC_PASSWORD")
+    if password:
+        return password
+    return getpass.getpass("Enter your ArchiSteamFarm host password: ")
+
+
+def parse_package_list(value: str) -> list[str]:
+    return [
+        package for package in (item.strip() for item in value.split(",")) if package
+    ]
 
 
 def fetch_package_list(url: str) -> list[str]:
     try:
         response = requests.get(url, timeout=30)
         response.raise_for_status()
-        package_list = response.text.split(",")
+        package_list = parse_package_list(response.text)
         print(f"Downloaded repo package list with {len(package_list)} free packages.")
         return package_list
     except requests.RequestException as e:
@@ -108,24 +113,29 @@ def fetch_owned_games(steam_username: str) -> str:
         return ""
 
 
-def load_activated_packages() -> list[str]:
+def load_activated_packages(steam_username: str) -> list[str]:
     try:
-        with open("activated_packages.txt", encoding="utf8") as file:
-            return file.read().split(",")
+        with open(ACTIVATED_PACKAGES_FILE, encoding="utf8") as file:
+            return parse_package_list(file.read())
     except FileNotFoundError:
-        with open("activated_packages.txt", "w", encoding="utf8") as file:
-            log.info("Created activated_packages file")
-            steam_username = config["STEAM"]["username"]
-            if steam_username not in {"", "your STEAM username"}:
-                file.write(fetch_owned_games(steam_username))
-        with open("activated_packages.txt", encoding="utf8") as file:
-            return file.read().split(",")
+        owned_games = ""
+        if steam_username not in {"", "your STEAM username"}:
+            owned_games = fetch_owned_games(steam_username)
+        with open(ACTIVATED_PACKAGES_FILE, "w", encoding="utf8") as file:
+            file.write(owned_games)
+        log.info("Created activated_packages file")
+        return parse_package_list(owned_games)
 
 
-async def activate_packages(asf: IPC, tries: int) -> bool:
+def record_activated_package(package: str) -> None:
+    with open(ACTIVATED_PACKAGES_FILE, "a", encoding="utf8") as file:
+        file.write(package + ",")
+
+
+async def activate_packages(asf: IPC, tries: int, config: dict[str, Any]) -> bool:
     url = config.get("package_list_url", DEFAULT_PACKAGE_LIST_URL)
     package_list = fetch_package_list(url)
-    activated_packages = load_activated_packages()
+    activated_packages = load_activated_packages(config["STEAM"]["username"])
 
     apps = [app for app in package_list if app not in activated_packages]
     random.shuffle(apps)
@@ -150,11 +160,10 @@ async def activate_packages(asf: IPC, tries: int) -> bool:
 
                 if any(x in resp.result for x in success_codes):
                     activated_package = True
-                    with open("activated_packages.txt", "a", encoding="utf8") as file:
-                        file.write(app + ",")
+                    record_activated_package(app)
             else:
                 log.info("Error: %s", resp.message)
-            time.sleep(activation_delay)
+            await asyncio.sleep(activation_delay)
     else:
         print(
             f"Out of {len(package_list)} known free packages, all are already activated. Skipping activation phase.",
@@ -164,24 +173,35 @@ async def activate_packages(asf: IPC, tries: int) -> bool:
     print(
         f"Waiting {config['repeat_hour_delay']} hours to check for new free packages.",
     )
-    for _ in tqdm(range(delay), desc="waiting..."):
-        time.sleep(1)
+    await asyncio.sleep(delay)
     return activated_package
 
 
-async def main() -> None:
+async def main(config: dict[str, Any], password: str) -> None:
     async with IPC(
         ipc=config["IPC"]["host"],
-        password=config["IPC"]["password"],
+        password=password,
     ) as asf:
         tries = 0
         while True:
             tries += 1
-            activated_package = await activate_packages(asf, tries)
+            activated_package = await activate_packages(asf, tries, config)
             if activated_package:
                 break
 
 
-loop = asyncio.get_event_loop()
-loop.run_until_complete(main())
-loop.close()
+def run() -> None:
+    logging.basicConfig(
+        filename=LOGGING_FILE,
+        filemode="w",
+        format="%(asctime)s,%(msecs)d %(name)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+        level=logging.INFO,
+    )
+    config = load_config()
+    password = get_ipc_password()
+    asyncio.run(main(config, password))
+
+
+if __name__ == "__main__":
+    run()
